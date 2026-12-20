@@ -1,3 +1,4 @@
+# Used generative AI to help implement this
 """CLIP-T: CLIP similarity between each generated output and the prompt that produced it.
 
 Scans outputs/<set>/<prompt folder>/<group>/[adversarial_]<name>_output.png (same layout and

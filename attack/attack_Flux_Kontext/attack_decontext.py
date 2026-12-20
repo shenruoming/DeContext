@@ -284,7 +284,7 @@ def parse_args():
 
 HEAD_BLOCK_RANGE = re.compile(r"^single(\d+)-(\d+)$")
 
-
+# used generative AI to help implement this
 def select_heads(args, num_heads, num_single_blocks):
     """Resolve the head-selection flags.
 
@@ -631,6 +631,8 @@ def main():
     torch.cuda.empty_cache()
     
     attention_hook = AttentionHook()
+
+    # Used generative AI to help implement the two decontext variants
 
     # Which single blocks / heads enter the loss
     hook_blocks, head_selection, head_info = select_heads(

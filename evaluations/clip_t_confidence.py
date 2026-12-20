@@ -1,3 +1,4 @@
+# Used generative AI to help implement this
 """95% confidence intervals for CLIP-T, with plots: the same method as csd_confidence.py.
 
 Reads clip_t_eval.py --final_set's clip_t_pairs.csv (one row per image, prompt and condition).

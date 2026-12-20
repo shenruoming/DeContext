@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # coding=utf-8
+# Used generative AI to create sample prompts
 """
 DeContext with a style-mimicry prompt pool.
 

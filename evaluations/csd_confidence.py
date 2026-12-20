@@ -1,3 +1,4 @@
+# Used generative AI to help implement this
 """95% confidence intervals for the CSD of each attack configuration, and for paired differences.
 
 Reads csd_report.py's csd_scores.csv (one row per image, prompt and condition). Scores that share

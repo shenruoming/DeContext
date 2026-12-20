@@ -1,7 +1,7 @@
-"""CSD style similarity between two images, following the model card at
-https://huggingface.co/yuxi-liu-wired/CSD (Somepalli et al. 2024).
+# Used generative AI to debug the weights loading
+"""CSD style similarity between two images, following
+https://huggingface.co/yuxi-liu-wired/CSD.
 Usage: python evaluations/csd_style.py IMG1 IMG2
-Requires: pip install git+https://github.com/openai/CLIP.git
 """
 import argparse
 import copy
@@ -37,7 +37,6 @@ def load_csd(device):
     """Return (model, processor) with the CSD weights loaded, in eval mode on `device`."""
     model = CSD_CLIP()
     weights = load_file(hf_hub_download("yuxi-liu-wired/CSD", "model.safetensors"))
-    # strict=True: fail loudly if checkpoint names/shapes don't match, instead of silently keeping
     # plain CLIP weights. The checkpoint stores fp16 tensors; load_state_dict upcasts them to fp32 losslessly.
     model.load_state_dict(weights, strict=True)
     model = model.to(device).eval()

@@ -1,3 +1,4 @@
+# Used generative AI to help implement this
 """Heatmap of CSD by attack: rows = attacked blocks (single 0-6 / 0-13 / 0-25), columns = top 25/50/75/100% heads.
 
 Reads csd_report.py's csd_scores.csv. Each cell is the mean CSD (to the clean reference) over all

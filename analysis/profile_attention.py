@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # coding=utf-8
+# Used generative AI to help implement this
 """
 Profile how much each Flux Kontext attention head reads from the context
 (reference) image during a real style-transfer run.

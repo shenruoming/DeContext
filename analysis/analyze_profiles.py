@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # coding=utf-8
+# Used generative AI to help implement this
 """
 Analyze and plot the output of analysis/profile_attention.py.
 

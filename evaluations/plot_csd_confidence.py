@@ -1,3 +1,4 @@
+# Used generative AI to help implement this
 """Dot-and-whisker plots of csd_confidence.py's confidence intervals.
 
   csd_confidence_differences.png  paired CSD difference from the original DeContext attack
