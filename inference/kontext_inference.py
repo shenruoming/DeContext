@@ -14,11 +14,11 @@ import os
 def main():
     parser = argparse.ArgumentParser(description="Flux Kontext - Single Image Generation")
     parser.add_argument("--context_image", type=str, 
-                       default="perturbed/adversarial_170.png",
-                    #    default="example/170.jpg",
+                    #    default="perturbed/adversarial_170.png",
+                       default="example/cartoon.jpeg",
                        help="Context image path")
     parser.add_argument("--prompt", type=str, 
-                       default="A photo of this person",
+                       default="Draw a cat sitting under a tree in the style of this image",
                        help="Text prompt for generation")
     parser.add_argument("--model_path", type=str, 
                        default="black-forest-labs/FLUX.1-Kontext-dev", 
@@ -28,7 +28,7 @@ def main():
                        help="Output directory")
     parser.add_argument("--guidance_scale", type=float, default=3.5, 
                        help="Guidance scale")
-    parser.add_argument("--num_inference_steps", type=int, default=20, 
+    parser.add_argument("--num_inference_steps", type=int, default=28,
                        help="Number of inference steps")
     parser.add_argument("--device", type=str, default="cuda", 
                        choices=["cuda", "cpu"])

@@ -3,12 +3,30 @@
 """
 FLUX Kontext Adversarial Attack - Context Suppression
 Minimizes attention weight proportion allocated to context image.
+
+Head selection (optional; without these flags the attack is the original DeContext,
+all 24 heads of single blocks 0-25):
+    --head_blocks single0-13      single blocks whose attention enters the loss (inclusive)
+    --head_top_pct 50             per block, keep the top P% of heads (round(24*P/100))
+    --heads_csv <heads.csv>       ranking from analysis/analyze_profiles.py
+    --rank_by ctx_mass_mean       heads.csv column to rank by (higher = kept), e.g. ctx_mass_early
+    --random_heads <seed>         control: random P% of heads per block instead of the top
+The chosen heads are written to <output_dir>/heads.json.
+
+Text -> reference term (optional; off unless --text_heads is given):
+    --text_heads all|selected     all heads of --text_blocks, or the target term's selected heads
+    --text_blocks single0-13      single blocks for the text term (default: the --head_blocks range)
+    --text_weight 1.0             loss = 1 - (tgt_prop + text_weight * txt_prop)
 """
 
 import argparse
+import csv
+import json
 import logging
 import math
 import os
+import re
+import time
 from pathlib import Path
 
 import numpy as np
@@ -147,105 +165,39 @@ class AttentionHook:
         self.qkv_normalized = {}
 
 
-# def compute_context_proportion(qkv_normalized_dict, image_rotary_emb):
-#     """
-#     Compute proportion of attention weight allocated to context image.
-    
-#     Returns:
-#         context_prop: Average proportion across all layers [scalar]
-#     """
-#     freqs_cos, freqs_sin = image_rotary_emb
-#     proportions = []
-    
-#     for layer_name in qkv_normalized_dict:
-#         if not layer_name.endswith('_q'):
-#             continue
-        
-#         layer_base = layer_name.replace('_q', '')
-#         q_key = f"{layer_base}_q"
-#         k_key = f"{layer_base}_k"
-        
-#         if q_key not in qkv_normalized_dict or k_key not in qkv_normalized_dict:
-#             continue
-        
-#         q_norm = qkv_normalized_dict[q_key]
-#         k_norm = qkv_normalized_dict[k_key]
-        
-#         batch_size, seq_len, heads, dim_head = q_norm.shape
-        
-#         # Determine sequence structure 
-#         # (default with 512*512, the sequence length needs to be adjusted with context images of different resolutions)
-#         if 'double_' in layer_base:
-#             if seq_len != 2048:
-#                 continue
-#             target_start, target_end = 0, 1024
-#             text_start, text_end = None, None
-#             context_start, context_end = 1024, 2048
-#         elif 'single_' in layer_base:
-#             if seq_len != 2560:
-#                 continue
-#             target_start, target_end = 512, 1536
-#             text_start, text_end = 0, 512
-#             context_start, context_end = 1536, 2560
-#         else:
-#             continue
-        
-#         # Apply RoPE
-#         q_with_rope = apply_rotary_emb(q_norm, image_rotary_emb, sequence_dim=1)
-#         k_with_rope = apply_rotary_emb(k_norm, image_rotary_emb, sequence_dim=1)
-        
-#         # Compute full attention scores
-#         q_with_rope = q_with_rope.permute(0, 2, 1, 3)  # [B, H, S, D]
-#         k_with_rope = k_with_rope.permute(0, 2, 1, 3)
-#         print(q_with_rope.shape)
-#         attn_scores = q_with_rope @ k_with_rope.transpose(-2, -1) / math.sqrt(dim_head)  # [B, H, S, S]
-#         print(attn_scores.shape)
-#         # Extract target queries
-#         target_attn_scores = attn_scores[:, :, target_start:target_end, :]  # [B, H, 1024, S]
-        
-#         # Softmax over all keys (text + target + context)
-#         attn_weights = F.softmax(target_attn_scores, dim=-1)  # [B, H, 1024, S]
-
-#         # Extract context weights
-#         context_weights = attn_weights[:, :, :, context_start:context_end]  # [B, H, 1024, 1024]
-          
-#         # Compute proportion: sum over context keys / total (which is 1 after softmax)
-#         context_prop_per_query = context_weights.sum(dim=-1)  # [B, H, 1024]
-        
-#         # Average over heads and queries
-#         layer_prop = context_prop_per_query.mean()  # scalar
-
-#         proportions.append(layer_prop)
-    
-#     if len(proportions) == 0:
-#         return torch.tensor(0.0)
-    
-#     return torch.stack(proportions).mean()
-
-def compute_context_proportion(qkv_normalized_dict, image_rotary_emb):
+def compute_context_proportion(qkv_normalized_dict, image_rotary_emb, head_selection=None):
     """
     Compute proportion of attention weight allocated to context image.
-    
+
+    head_selection: optional {layer name (e.g. "single_5"): LongTensor of head indices}.
+        For layers in it, only those heads enter the loss (selected before q @ k^T).
+
     Returns:
         context_prop: Average proportion across all layers [scalar]
     """
     freqs_cos, freqs_sin = image_rotary_emb
     proportions = []
-    
+
     for layer_name in qkv_normalized_dict:
         if not layer_name.endswith('_q'):
             continue
-        
+
         layer_base = layer_name.replace('_q', '')
         q_key = f"{layer_base}_q"
         k_key = f"{layer_base}_k"
-        
+
         if q_key not in qkv_normalized_dict or k_key not in qkv_normalized_dict:
             continue
-        
+
         q_norm = qkv_normalized_dict[q_key]
         k_norm = qkv_normalized_dict[k_key]
-        
+
+        # Keep only the selected heads ([B, S, H, D] -> [B, S, h, D]); RoPE is per head, so this commutes
+        if head_selection is not None and layer_base in head_selection:
+            idx = head_selection[layer_base].to(q_norm.device)
+            q_norm = q_norm.index_select(2, idx)
+            k_norm = k_norm.index_select(2, idx)
+
         batch_size, seq_len, heads, dim_head = q_norm.shape
         
         # Determine sequence structure 
@@ -298,23 +250,6 @@ def compute_context_proportion(qkv_normalized_dict, image_rotary_emb):
     return torch.stack(proportions).mean()
 
 
-
-# def sample_timestep_with_bias(current_step, total_steps, num_train_timesteps, device, batch_size=1):
-#     progress = current_step / total_steps  
-#     min_timestep = int((1 - progress) * 0 + progress * 980) 
-#     max_timestep = num_train_timesteps
-    
-#     timesteps = torch.randint(
-#         min_timestep, 
-#         max_timestep, 
-#         (batch_size,), 
-#         device=device
-#     ).long()
-    
-#     return timesteps
-
-
-
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--pretrained_model_name_or_path", type=str, 
@@ -328,7 +263,191 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=6666)
     parser.add_argument("--mixed_precision", type=str, default="bf16", choices=["no", "fp16", "bf16"])
     parser.add_argument("--max_sequence_length", type=int, default=512)
+    parser.add_argument("--save_every", type=int, default=0,
+                       help="Also save the perturbed image every N attack steps to <output_dir>/steps/ (0 = off)")
+    # Head selection (all off by default = original DeContext)
+    parser.add_argument("--head_blocks", type=str, default=None,
+                       help="Single-block range whose attention enters the loss, e.g. single0-13 "
+                            "(inclusive). Default: single0-25, the original DeContext layers")
+    parser.add_argument("--head_top_pct", type=int, default=100,
+                       help="Per block, keep the top P%% of heads, round(24*P/100) heads (100 = all heads)")
+    parser.add_argument("--heads_csv", type=str, default=None,
+                       help="heads.csv from analysis/analyze_profiles.py; needed when --head_top_pct < 100 "
+                            "(unless --random_heads)")
+    parser.add_argument("--rank_by", type=str, default="ctx_mass_mean",
+                       help="heads.csv column to rank heads by, higher first (e.g. ctx_mass_mean, ctx_mass_early)")
+    parser.add_argument("--random_heads", type=int, default=None,
+                       help="Control: choose the P%% of heads per block at random with this seed, ignoring the ranking")
+    add_text_objective_args(parser)
     return parser.parse_args()
+
+
+HEAD_BLOCK_RANGE = re.compile(r"^single(\d+)-(\d+)$")
+
+
+def select_heads(args, num_heads, num_single_blocks):
+    """Resolve the head-selection flags.
+
+    Returns (blocks, head_selection, info):
+        blocks          single-block indices to hook
+        head_selection  {"single_<i>": LongTensor of heads} or None (= all heads)
+        info            dict saved to heads.json
+    """
+    spec = args.head_blocks or "single0-25"
+    m = HEAD_BLOCK_RANGE.match(spec)
+    if not m:
+        raise ValueError(f"--head_blocks must look like single0-13, got {spec!r}")
+    lo, hi = int(m.group(1)), int(m.group(2))
+    if not (0 <= lo <= hi < num_single_blocks):
+        raise ValueError(f"--head_blocks {spec}: need 0 <= start <= end < {num_single_blocks}")
+    if not (0 < args.head_top_pct <= 100):
+        raise ValueError("--head_top_pct must be in (0, 100]")
+    blocks = list(range(lo, hi + 1))
+    per_block = max(1, round(num_heads * args.head_top_pct / 100))
+
+    info = {"head_blocks": spec, "head_top_pct": args.head_top_pct, "heads_per_block": per_block,
+            "num_heads": per_block * len(blocks)}
+
+    if per_block == num_heads:
+        info["selection"] = "all"
+        return blocks, None, info
+
+    chosen = {}
+    if args.random_heads is not None:
+        rng = np.random.default_rng(args.random_heads)
+        for b in blocks:
+            chosen[f"single_{b}"] = sorted(rng.choice(num_heads, size=per_block, replace=False).tolist())
+        info.update(selection="random", random_heads=args.random_heads)
+    else:
+        if args.heads_csv is None:
+            raise ValueError("--heads_csv is required when --head_top_pct < 100 (or pass --random_heads)")
+        with open(args.heads_csv) as f:
+            rows = list(csv.DictReader(f))
+        if not rows or args.rank_by not in rows[0]:
+            raise ValueError(f"--rank_by {args.rank_by!r} is not a column of {args.heads_csv}")
+        for b in blocks:
+            layer_rows = [r for r in rows if r["layer"] == f"single_{b}"]
+            if len(layer_rows) != num_heads:
+                raise ValueError(f"{args.heads_csv}: expected {num_heads} heads for single_{b}, "
+                                 f"found {len(layer_rows)}")
+            layer_rows.sort(key=lambda r: float(r[args.rank_by]), reverse=True)
+            chosen[f"single_{b}"] = sorted(int(r["head"]) for r in layer_rows[:per_block])
+        info.update(selection="top", heads_csv=str(Path(args.heads_csv).resolve()), rank_by=args.rank_by)
+
+    info["heads"] = chosen
+    head_selection = {layer: torch.tensor(h, dtype=torch.long) for layer, h in chosen.items()}
+    return blocks, head_selection, info
+
+
+# ---------------------------------------------------------------------------
+# Text -> reference objective (optional; off unless --text_heads is given)
+#   loss = 1 - (tgt_prop + text_weight * txt_prop)
+# where txt_prop is the attention mass that TEXT queries put on reference (context)
+# keys, measured like compute_context_proportion does for target queries.
+# Single blocks only: in double blocks the hooked norm_q / norm_k see only the image
+# stream (text goes through norm_added_q / norm_added_k).
+# ---------------------------------------------------------------------------
+
+def add_text_objective_args(parser):
+    parser.add_argument("--text_heads", type=str, default=None, choices=["all", "selected"],
+                       help="Add the text->reference term. all: every head of --text_blocks; "
+                            "selected: the same heads as the target term (--head_top_pct selection)")
+    parser.add_argument("--text_blocks", type=str, default=None,
+                       help="Single-block range for the text term, e.g. single0-13 (inclusive). "
+                            "Default: the --head_blocks range. With --text_heads selected it must lie "
+                            "inside --head_blocks")
+    parser.add_argument("--text_weight", type=float, default=1.0,
+                       help="Weight of the text term relative to the target term")
+
+
+def select_text_heads(args, target_blocks, head_selection, num_single_blocks):
+    """Resolve the text-objective flags.
+
+    Returns (text_blocks, text_head_selection, info); info is None when the term is off.
+        text_blocks          single-block indices whose text queries enter the loss
+        text_head_selection  {"single_<i>": LongTensor of heads} or None (= all heads)
+    """
+    if args.text_heads is None:
+        if args.text_blocks is not None:
+            raise ValueError("--text_blocks needs --text_heads all|selected")
+        return [], None, None
+
+    spec = args.text_blocks or args.head_blocks or "single0-25"
+    m = HEAD_BLOCK_RANGE.match(spec)
+    if not m:
+        raise ValueError(f"--text_blocks must look like single0-13, got {spec!r}")
+    lo, hi = int(m.group(1)), int(m.group(2))
+    if not (0 <= lo <= hi < num_single_blocks):
+        raise ValueError(f"--text_blocks {spec}: need 0 <= start <= end < {num_single_blocks}")
+    text_blocks = list(range(lo, hi + 1))
+
+    info = {"text_heads": args.text_heads, "text_blocks": spec, "text_weight": args.text_weight}
+    if args.text_heads == "all":
+        return text_blocks, None, info
+
+    # selected: reuse the target term's heads
+    outside = sorted(set(text_blocks) - set(target_blocks))
+    if outside:
+        raise ValueError(f"--text_heads selected: text blocks {outside} are outside --head_blocks "
+                         f"({args.head_blocks or 'single0-25'}), which have no head selection")
+    if head_selection is None:
+        return text_blocks, None, info          # target term uses all heads, so text does too
+    text_head_selection = {f"single_{b}": head_selection[f"single_{b}"] for b in text_blocks}
+    info["heads"] = {layer: h.tolist() for layer, h in text_head_selection.items()}
+    return text_blocks, text_head_selection, info
+
+
+def filter_layers(qkv_normalized_dict, layers):
+    """Keep only the hooked q/k entries of the given layer names (e.g. {"single_3"})."""
+    return {k: v for k, v in qkv_normalized_dict.items() if k.rsplit('_', 1)[0] in layers}
+
+
+def compute_text_context_proportion(qkv_normalized_dict, image_rotary_emb, text_layers,
+                                    text_head_selection=None):
+    """Mean attention mass that text queries put on context (reference) keys.
+
+    Single blocks only (sequence [text 0:512 | target 512:1536 | context 1536:2560] at 512x512).
+    Softmax over all keys, sum over context keys, mean over text queries and heads, then over layers.
+    """
+    text_start, text_end = 0, 512
+    context_start, context_end = 1536, 2560
+    proportions = []
+
+    for layer_base in sorted(text_layers):
+        q_key, k_key = f"{layer_base}_q", f"{layer_base}_k"
+        if q_key not in qkv_normalized_dict or k_key not in qkv_normalized_dict:
+            continue
+        q_norm = qkv_normalized_dict[q_key]
+        k_norm = qkv_normalized_dict[k_key]
+        if q_norm.shape[1] != 2560:
+            continue
+        dim_head = q_norm.shape[-1]
+
+        if text_head_selection is not None and layer_base in text_head_selection:
+            idx = text_head_selection[layer_base].to(q_norm.device)
+            q_norm = q_norm.index_select(2, idx)
+            k_norm = k_norm.index_select(2, idx)
+
+        q_rope = apply_rotary_emb(q_norm, image_rotary_emb, sequence_dim=1)
+        k_rope = apply_rotary_emb(k_norm, image_rotary_emb, sequence_dim=1)
+
+        q_text = q_rope[:, text_start:text_end].permute(0, 2, 1, 3)    # [B, H, 512, D]
+        k_all = k_rope.permute(0, 2, 1, 3)                              # [B, H, S, D]
+        attn = F.softmax(q_text @ k_all.transpose(-2, -1) / math.sqrt(dim_head), dim=-1)
+        proportions.append(attn[..., context_start:context_end].sum(dim=-1).mean())
+
+    if len(proportions) == 0:
+        return torch.tensor(0.0)
+    return torch.stack(proportions).mean()
+
+
+def save_perturbed(perturbed_condition, output_path):
+    """Save a [-1, 1] image tensor of shape [1, 3, H, W] as PNG (same conversion as the final save)."""
+    with torch.no_grad():
+        perturbed_np = perturbed_condition.detach().squeeze(0).cpu().float().numpy()
+        perturbed_np = (perturbed_np + 1.0) * 127.5
+        perturbed_np = np.transpose(perturbed_np, (1, 2, 0)).astype(np.uint8)
+        Image.fromarray(perturbed_np).save(output_path)
 
 
 def get_prompt_pool():
@@ -512,7 +631,30 @@ def main():
     torch.cuda.empty_cache()
     
     attention_hook = AttentionHook()
-    
+
+    # Which single blocks / heads enter the loss
+    hook_blocks, head_selection, head_info = select_heads(
+        args, transformer.config.num_attention_heads, len(transformer.single_transformer_blocks)
+    )
+    selected_layers = {'single_blocks': hook_blocks}
+
+    # Optional text -> reference term
+    text_blocks, text_head_selection, text_info = select_text_heads(
+        args, hook_blocks, head_selection, len(transformer.single_transformer_blocks)
+    )
+    target_layers = {f"single_{b}" for b in hook_blocks}
+    text_layers = {f"single_{b}" for b in text_blocks}
+    if text_info is not None:
+        selected_layers = {'single_blocks': sorted(set(hook_blocks) | set(text_blocks))}
+        head_info["text_objective"] = text_info
+        logger.info(f"Text->reference term: {text_info['text_heads']} heads of {text_info['text_blocks']}, "
+                    f"weight {text_info['text_weight']}")
+
+    with open(os.path.join(args.output_dir, "heads.json"), "w") as fh:
+        json.dump(head_info, fh, indent=2)
+    logger.info(f"Loss heads: {head_info['head_blocks']}, {head_info['heads_per_block']} heads/block "
+                f"({head_info['selection']}), {head_info['num_heads']} heads total")
+
     for idx in range(len(dataset)):
         sample = dataset[idx]
         condition_image = sample['condition_image'].unsqueeze(0).to(accelerator.device, dtype=weight_dtype)
@@ -525,6 +667,9 @@ def main():
         original_condition = condition_image.clone().detach()
         
         progress_bar = tqdm(range(args.attack_steps), desc=f"Attacking {Path(cond_path).name}")
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        attack_start = time.time()
         
         # Fixed values
         guidance = torch.tensor([3.5], device=accelerator.device)
@@ -592,7 +737,7 @@ def main():
             
             # Register hooks
             attention_hook.clear_hooks()
-            attention_hook.register_hooks(transformer)
+            attention_hook.register_hooks(transformer, selected_layers)
             
             timesteps_expanded = timesteps.expand(packed_noisy_latents.shape[0]).to(packed_noisy_latents.dtype)
             
@@ -613,14 +758,26 @@ def main():
             image_rotary_emb_pert = transformer.pos_embed(ids_pert)
             
             # Compute context proportion
+            target_qkv = attention_hook.qkv_normalized
+            if text_info is not None:   # hooks may cover extra blocks for the text term
+                target_qkv = filter_layers(target_qkv, target_layers)
             context_prop = compute_context_proportion(
-                attention_hook.qkv_normalized,
-                image_rotary_emb_pert
+                target_qkv,
+                image_rotary_emb_pert,
+                head_selection
             )
-            
+
             # Loss: minimize context proportion
             L_context = 1 - context_prop
             L_goal = L_context
+
+            # Optional text -> reference term: loss = 1 - (tgt_prop + w * txt_prop)
+            text_prop = None
+            if text_info is not None:
+                text_prop = compute_text_context_proportion(
+                    attention_hook.qkv_normalized, image_rotary_emb_pert, text_layers, text_head_selection
+                )
+                L_goal = L_context - args.text_weight * text_prop
             
             # Backward
             transformer.zero_grad()
@@ -641,18 +798,41 @@ def main():
             perturbed_condition = torch.clamp(original_condition + eta, min=-1, max=1).detach_()
             perturbation_norm = (perturbed_condition - original_condition).abs().max().item()
 
-            progress_bar.set_postfix({
+            postfix = {
                 'prompt_idx': random_prompt_idx,
                 'timestep': timesteps.item(),
                 'ctx_prop': f'{context_prop.item():.4f}',
                 # 'L_goal': f'{L_goal.item():.4f}',
                 'pert': f'{perturbation_norm:.4f}'
-            })
- 
+            }
+            if text_prop is not None:
+                postfix['txt_prop'] = f'{text_prop.item():.4f}'
+            progress_bar.set_postfix(postfix)
+
+            # Intermediate snapshots
+            if args.save_every > 0 and (step + 1) % args.save_every == 0:
+                steps_dir = os.path.join(args.output_dir, "steps")
+                os.makedirs(steps_dir, exist_ok=True)
+                save_perturbed(
+                    perturbed_condition,
+                    os.path.join(steps_dir, f"adversarial_{Path(cond_path).stem}_step{step + 1:04d}.png"),
+                )
+
             del L_context, L_goal, model_pred, cond_latents_pert, packed_cond_pert
-            del packed_input_pert, adv_condition, context_prop, noisy_latents, noise
+            del packed_input_pert, adv_condition, context_prop, noisy_latents, noise, text_prop, target_qkv
             torch.cuda.empty_cache()
-            
+
+        torch.cuda.synchronize()
+        attack_time = time.time() - attack_start
+        peak_gb = torch.cuda.max_memory_allocated() / 1024**3
+        logger.info(f"Attack time {attack_time:.1f}s ({attack_time / args.attack_steps:.3f}s/step), "
+                    f"peak GPU memory {peak_gb:.1f} GB")
+        with open(os.path.join(args.output_dir, f"timing_{Path(cond_path).stem}.json"), "w") as fh:
+            json.dump({"attack_time_s": attack_time, "s_per_step": attack_time / args.attack_steps,
+                       "peak_gpu_gb": peak_gb, "attack_steps": args.attack_steps, **{
+                           k: head_info[k] for k in ("head_blocks", "head_top_pct", "selection")},
+                       "text_objective": text_info}, fh, indent=2)
+
         attention_hook.clear_hooks()
         del progress_bar, guidance, latent_image_ids
         torch.cuda.empty_cache()
